@@ -1,0 +1,24 @@
+[project]
+name = "project1_caf_analysis"
+version = "0.1.0"
+description = "Single-Cell Analysis of Cancer-Associated Fibroblasts (CAFs)"
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64"]
+
+[dependencies]
+r-base = ">=4.0"
+r-seurat = "*"
+r-dplyr = "*"
+r-future = "*"
+r-rmarkdown = "*"
+r-ggplot2 = "*"
+"bioconductor-clusterprofiler" = "*"
+"bioconductor-org.hs.eg.db" = "*"
+r-patchwork = "*"
+sed = "*"
+make = "*"
+coreutils = "*"
+grep = "*"
+
+[tasks]
+build-report = "Rscript render_report.R"
