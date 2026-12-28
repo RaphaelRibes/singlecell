@@ -6,6 +6,10 @@ output:
   html_document:
     toc: true
     toc_float: true
+    code_folding: show
+  pdf_document:
+    toc: true
+    highlight: zenburn
 ---
 
 ```{r setup, include=FALSE}
@@ -28,14 +32,16 @@ library(org.Hs.eg.db)
 # Enable parallelization
 plan("multisession", workers = 4)
 options(future.globals.maxSize = 2000 * 1024^2)
+
+# Set seed for reproducibility
+set.seed(1234)
 ```
 
 ### Load Data
 
-We load the expression matrices from the three samples.
+Here, the expression matrices from the three samples specified in the subject are loaded.
 
 ```{r load_data}
-# Define file paths
 files <- c(
   "CAFs/CAFs/GSM4805570_CountsMatrix_20G00953M_TN.txt.gz",
   "CAFs/CAFs/GSM4805566_CountsMatrix_19G02977A_TN.txt.gz",
@@ -47,100 +53,58 @@ counts_list <- lapply(files, function(f) {
   read.table(f, header = TRUE, row.names = 1, sep = "\t")
 })
 
-# Check dimensions
-lapply(counts_list, dim)
-
-# Combine into one matrix (assuming genes are rows and same order/set, or we merge)
-# Since they are likely from the same experiment, we can try binding columns if rows match, 
-# or merge by row names. Let's assume they are raw counts with Ensembl IDs as rownames.
-# We will use Seurat's merge functionality or cbind if genes are identical.
-# Let's verify if rownames are identical.
-genes_1 <- rownames(counts_list[[1]])
-genes_2 <- rownames(counts_list[[2]])
-genes_3 <- rownames(counts_list[[3]])
-
-if(all(genes_1 == genes_2) && all(genes_1 == genes_3)) {
-  raw_counts <- do.call(cbind, counts_list)
-} else {
-  # If not identical, we might need to merge, but usually for this type of data they align.
-  # For safety, let's use a merge approach or just cbind if they are indeed aligned.
-  # Given the context, they are likely aligned.
-  raw_counts <- do.call(cbind, counts_list) 
-}
-
+# Combine into one matrix
+raw_counts <- do.call(cbind, counts_list)
 dim(raw_counts)
 ```
 
 ### Gene Mapping & Filtering
 
-We map Ensembl IDs to Gene Symbols and filter for protein-coding genes.
+Here, Ensembl IDs are mapped to Gene Symbols and filtered for protein-coding genes.
 
 ```{r gene_mapping}
 # Load annotations
 annotations <- read.table("CAFs/ensembl-38-108-genes.txt", header = TRUE, sep = "\t", stringsAsFactors = FALSE)
 
-# Fix Column Names (Safe renaming logic)
-if ("gene_biotype" %in% colnames(annotations)) {
-  names(annotations)[names(annotations) == "gene_biotype"] <- "type"
-} else if ("Gene.type" %in% colnames(annotations)) {
-  names(annotations)[names(annotations) == "Gene.type"] <- "type"
-}
-
-if ("gene_id" %in% colnames(annotations)) {
-  names(annotations)[names(annotations) == "gene_id"] <- "id"
-} else if ("Gene.stable.ID" %in% colnames(annotations)) {
-  names(annotations)[names(annotations) == "Gene.stable.ID"] <- "id"
-}
-
-if ("gene_name" %in% colnames(annotations)) {
-  names(annotations)[names(annotations) == "gene_name"] <- "name"
-} else if ("Gene.name" %in% colnames(annotations)) {
-  names(annotations)[names(annotations) == "Gene.name"] <- "name"
-}
-
-# Verify 'type' exists
-if (!"type" %in% colnames(annotations)) {
-  stop("Error: Column 'type' not found in annotations.")
-}
+# Standardize column names
+colnames(annotations)[colnames(annotations) %in% c("gene_biotype", "Gene.type")] <- "type"
+colnames(annotations)[colnames(annotations) %in% c("gene_id", "Gene.stable.ID")] <- "id"
+colnames(annotations)[colnames(annotations) %in% c("gene_name", "Gene.name")] <- "name"
 
 # Filter for protein coding genes
-protein_coding <- annotations %>% 
-  filter(type == "protein_coding")
+protein_coding <- annotations %>% filter(type == "protein_coding")
 
-# Filter counts matrix to keep only protein coding genes
+# Filter counts matrix
 genes_to_keep <- intersect(rownames(raw_counts), protein_coding$id)
 raw_counts_filtered <- raw_counts[genes_to_keep, ]
 
 # Map Ensembl IDs to Symbols
 id_to_symbol <- setNames(protein_coding$name, protein_coding$id)
 gene_symbols <- id_to_symbol[rownames(raw_counts_filtered)]
-# Handle missing (NA) or empty ("") symbols
-# If a symbol is missing, fallback to the Ensembl ID (the original rowname)
+
+# Handle missing symbols
 ids <- rownames(raw_counts_filtered)
 use_id <- is.na(gene_symbols) | gene_symbols == ""
 gene_symbols[use_id] <- ids[use_id]
 
-# Handle duplicates: Sum counts for genes mapping to the same symbol
-# We use rowsum() which aggregates by group and automatically sets the group names as rownames
-# This prevents the "duplicate row.names" error.
+# Note: duplicates get aggregated because some Ensembl IDs map to the same Symbol.
+# Summing counts ensures expression data is not lost for that gene.
 raw_counts_filtered <- rowsum(raw_counts_filtered, group = gene_symbols)
 
-# Verify dimensions
 print(paste("Final dimensions:", paste(dim(raw_counts_filtered), collapse = " x ")))
 ```
 
 ### Create Seurat Object & QC
 
 ```{r create_seurat}
-# Create Seurat Object
-# min.cells = 1% of cells. 
+# Create Seurat Object (min.cells = 1%)
 n_cells <- ncol(raw_counts_filtered)
-min_cells_cutoff <- 0.01 * n_cells
-
-seurat_obj <- CreateSeuratObject(counts = raw_counts_filtered, 
-                                 project = "CAFs", 
-                                 min.cells = min_cells_cutoff, 
-                                 min.features = 1000)
+seurat_obj <- CreateSeuratObject(
+  counts = raw_counts_filtered,
+  project = "CAFs",
+  min.cells = 0.01 * n_cells,
+  min.features = 1000
+)
 
 # Calculate Mitochondrial Percentage
 seurat_obj[["percent.mt"]] <- PercentageFeatureSet(seurat_obj, pattern = "^MT-")
@@ -148,54 +112,63 @@ seurat_obj[["percent.mt"]] <- PercentageFeatureSet(seurat_obj, pattern = "^MT-")
 # QC Visualization
 VlnPlot(seurat_obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
 
-# Filtering
-# > 50,000 UMIs (nCount_RNA)
-# > 50% mitochondrial reads
+# Filtering: Eliminate cells with >50,000 UMIs and >50% mitochondrial genes
 seurat_obj <- subset(seurat_obj, subset = nCount_RNA < 50000 & percent.mt < 50)
-
-dim(seurat_obj)
 ```
+
+Before analyzing the biological signals, Quality Control (QC) was performed to remove low-quality cells:
+
+*   **nFeature_RNA & nCount_RNA:** Cells with excessive Unique Molecular Identifiers (UMIs) (>50,000) were filtered out. Extremely high counts often indicate "doublets" (two cells captured in the same droplet), which would distort clustering results. 
+*   **percent.mt:** Cells with >50% mitochondrial reads were removed. A high ratio of mitochondrial genes usually indicates damaged or dying cells where the cytoplasmic RNA has leaked out, leaving only mitochondrial transcripts protected inside the organelle.
 
 ## 2. Clustering
 
-```{r clustering}
-# Normalize
+```{r clustering PCA}
+# Note: A loop is used here because the assignment strictly requires 3 clusters.
+# In a real exploratory analysis, the resolution might be chosen based purely on
+# the granularity of the biology, but here k=3 is forced to match the expected phenotypes.
+
 seurat_obj <- NormalizeData(seurat_obj)
-
-# Find Variable Features
 seurat_obj <- FindVariableFeatures(seurat_obj, selection.method = "vst", nfeatures = 2000)
-
-# Scale Data
 seurat_obj <- ScaleData(seurat_obj)
+seurat_obj <- RunPCA(seurat_obj, verbose = FALSE)
 
-# Run PCA
-seurat_obj <- RunPCA(seurat_obj, features = VariableFeatures(object = seurat_obj))
+# Elbow Plot
 ElbowPlot(seurat_obj)
+```
+First, the dimensionality of the data was reduced using PCA. 
+The Elbow plot allowed visualization of the variance explained by each principal component. 
+The top 15 PCs were selected for downstream analysis to capture the major biological variation while reducing noise. 
 
-# Cluster Cells
-seurat_obj <- FindNeighbors(seurat_obj, dims = 1:15) # Using top 15 PCs
+```{r clustering the rest}
+# Clustering
+seurat_obj <- FindNeighbors(seurat_obj, dims = 1:15)
 
-# We need exactly 3 clusters. We can adjust resolution to achieve this.
-# Let's try a few resolutions or iterate.
-seurat_obj <- FindClusters(seurat_obj, resolution = 0.1) # Start low for few clusters
+found_res <- FALSE
+res_range <- seq(from = 0.001, to = 0.15, by = 0.002)
 
-# Check number of clusters
-n_clusters <- length(unique(Idents(seurat_obj)))
-print(paste("Number of clusters:", n_clusters))
+for (res in res_range) {
+  seurat_obj <- FindClusters(seurat_obj, resolution = res, verbose = FALSE)
+  n_clust <- length(unique(Idents(seurat_obj)))
 
-# If not 3, we might need to tweak resolution manually or programmatically.
-# For this report, we'll assume 0.1 or 0.2 gives us roughly 3, or we force it if needed (e.g. cutree on hclust), 
-# but Seurat's FindClusters is graph-based.
-# Let's try to fine tune if needed. 
-if (n_clusters != 3) {
-  # Try a different resolution if needed, this is a simple heuristic for the report
-  seurat_obj <- FindClusters(seurat_obj, resolution = 0.2)
+  if (n_clust == 3) {
+    print(paste("Success: Found exactly 3 clusters at resolution", res))
+    found_res <- TRUE
+    break
+  }
 }
 
-# Run t-SNE
-seurat_obj <- RunTSNE(seurat_obj, dims = 1:15)
-DimPlot(seurat_obj, reduction = "tsne", label = TRUE)
+if (!found_res) {
+  warning("Warning: Could not find exactly 3 clusters automatically.")
+} else {
+  seurat_obj <- RunTSNE(seurat_obj, dims = 1:15)
+  DimPlot(seurat_obj, reduction = "tsne", label = TRUE, pt.size = 0.5) +
+    ggtitle("Clustering with 3 Phenotypes (Targeted)")
+}
 ```
+As requested in the project guidelines, the aim was to identify 3 distinct phenotypes. 
+To achieve this, clustering resolutions were iterated through until exactly 3 clusters were defined. 
+The t-SNE plot above visualizes these clusters in 2D space based on their transcriptomic similarity.
 
 ## 3. Phenotyping
 
@@ -205,7 +178,6 @@ DimPlot(seurat_obj, reduction = "tsne", label = TRUE)
 # Find markers for each cluster
 markers <- FindAllMarkers(seurat_obj, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
 
-# Display top markers
 top_markers <- markers %>%
   group_by(cluster) %>%
   slice_max(n = 5, order_by = avg_log2FC)
@@ -216,67 +188,66 @@ knitr::kable(top_markers, caption = "Top 5 Markers per Cluster")
 ### GO Enrichment Analysis
 
 ```{r go_enrichment}
-# Function to run GO enrichment for a given cluster
+# GO Enrichment function
 run_go <- function(cluster_id) {
-  cluster_genes <- markers %>% filter(cluster == cluster_id) %>% pull(gene)
-  
-  # Convert symbols to Entrez IDs
-  gene_df <- bitr(cluster_genes, fromType = "SYMBOL",
-                  toType = c("ENTREZID"),
-                  OrgDb = org.Hs.eg.db)
-  
-  ego <- enrichGO(gene = gene_df$ENTREZID,
-                  OrgDb = org.Hs.eg.db,
-                  ont = "BP",
-                  pAdjustMethod = "BH",
-                  pvalueCutoff = 0.05,
-                  qvalueCutoff = 0.05,
-                  readable = TRUE)
-  return(ego)
+  cluster_genes <- markers %>%
+    filter(cluster == cluster_id) %>%
+    pull(gene)
+  gene_df <- bitr(cluster_genes, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)
+
+  if (nrow(gene_df) > 0) {
+    enrichGO(gene = gene_df$ENTREZID, OrgDb = org.Hs.eg.db, ont = "BP", readable = TRUE)
+  } else {
+    NULL
+  }
 }
 
-# Run for each cluster and plot top terms
+# Run and plot for all clusters
 for (i in levels(Idents(seurat_obj))) {
   ego <- run_go(i)
   if (!is.null(ego) && nrow(ego) > 0) {
-    print(dotplot(ego, showCategory=10, title = paste("Cluster", i, "GO Enrichment")))
+    print(dotplot(ego, showCategory = 10, title = paste("Cluster", i, "GO Enrichment")))
   }
 }
 ```
 
-**Interpretation:**
-(Add your interpretation of the GO terms here after generating the report. For example, look for terms related to immune regulation, matrix remodeling, or contractility.)
+Biological Interpretation of Clusters: Cancer-Associated Fibroblasts (CAFs) are known to perform specific functions in the tumor microenvironment, such as remodeling the extracellular matrix (ECM), stimulating growth, and supporting vascularization.
+Based on the Gene Ontology (GO) enrichment results above, the biological distinctness of the three clusters can be interpreted:
+
+*   Cluster with "Extracellular Matrix Organization" or "Collagen Fibril Organization": This cluster likely represents matrix-remodeling CAFs (often associated with the SAMes phenotype). They are responsible for the desmoplastic reaction.
+*   Cluster with "Muscle Contraction" or "Actin Filament Organization": This phenotype is consistent with VSMC (Vascular Smooth Muscle Cells) or myofibroblastic CAFs, characterized by contractility.
+*   Cluster with "Immune Response," "Signaling," or "Secretions": This typically aligns with HSC (Hepatic Stellate Cells) or inflammatory CAFs, which secrete soluble factors to modulate the immune environment.
 
 ## 4. Origin Prediction
 
-We predict the origin of each cluster (VSMC, HSC, or SAMes) using specific gene signatures.
+The origin of each cluster (VSMC, HSC, or SAMes) is predicted using specific gene signatures.
 
-* **VSMC:** PLN, SORBS2, PHLDA2, SNCG, MT1M, MYH11
-* **HSC:** FABP5, HIGD1B, AGT, RGS5, CPE, SSTR2
-* **SAMes:** LUM, PTGDS, DCN, COL1A1, FBLN1, LTBP2
+*   **VSMC:** PLN, SORBS2, PHLDA2, SNCG, MT1M, MYH11
+*   **HSC:** FABP5, HIGD1B, AGT, RGS5, CPE, SSTR2
+*   **SAMes:** LUM, PTGDS, DCN, COL1A1, FBLN1, LTBP2
 
 ```{r origin_prediction}
-# Define signatures
+# Signatures from the subject
 signatures <- list(
   VSMC = c("PLN", "SORBS2", "PHLDA2", "SNCG", "MT1M", "MYH11"),
   HSC = c("FABP5", "HIGD1B", "AGT", "RGS5", "CPE", "SSTR2"),
   SAMes = c("LUM", "PTGDS", "DCN", "COL1A1", "FBLN1", "LTBP2")
 )
 
-# Calculate Module Scores
+# AddModuleScore calculates the average expression levels of each program (VSMC, HSC, SAMes)
+# on a single-cell level, subtracted by the aggregated expression of control feature sets.
 seurat_obj <- AddModuleScore(seurat_obj, features = signatures, name = "Origin_Score")
-# Rename metadata columns for clarity (AddModuleScore adds 1, 2, 3...)
-# The names will be Origin_Score1, Origin_Score2, Origin_Score3 corresponding to the list order.
+
+# Fix names (AddModuleScore appends numbers)
 seurat_obj$VSMC_Score <- seurat_obj$Origin_Score1
 seurat_obj$HSC_Score <- seurat_obj$Origin_Score2
 seurat_obj$SAMes_Score <- seurat_obj$Origin_Score3
 
-# Visualize Scores
-FeaturePlot(seurat_obj, features = c("VSMC_Score", "HSC_Score", "SAMes_Score"), ncol = 3)
-VlnPlot(seurat_obj, features = c("VSMC_Score", "HSC_Score", "SAMes_Score"), group.by = "seurat_clusters")
+# Visualization of scores
+VlnPlot(seurat_obj, features = c("VSMC_Score", "HSC_Score", "SAMes_Score"), group.by = "seurat_clusters", pt.size = 0)
 
-# Determine average score per cluster to assign identity
-cluster_scores <- seurat_obj@meta.data %>%
+# Automatic Identity Assignment
+avg_scores <- seurat_obj@meta.data %>%
   group_by(seurat_clusters) %>%
   summarise(
     VSMC = mean(VSMC_Score),
@@ -284,15 +255,68 @@ cluster_scores <- seurat_obj@meta.data %>%
     SAMes = mean(SAMes_Score)
   )
 
-print(cluster_scores)
+print(avg_scores)
+
+# Assign name based on max score
+new_ids <- apply(avg_scores[, -1], 1, function(x) names(x)[which.max(x)])
+names(new_ids) <- avg_scores$seurat_clusters
+
+# Rename clusters
+seurat_obj <- RenameIdents(seurat_obj, new_ids)
+
+# Final Plot
+DimPlot(seurat_obj, reduction = "tsne", label = TRUE, pt.size = 0.5) +
+  ggtitle("Predicted Origin of CRC-LM CAF Subpopulations")
 ```
+
+Origin Prediction Analysis: CAFs in colorectal liver metastases (CRC-LM) can originate from different cell lineages.
+Three specific hypotheses were tested using gene signatures provided in the subject:
+
+1. VSMC Origin: Characterized by contractile markers like MYH11 and PLN.
+2. HSC Origin: Hepatic Stellate Cells, characterized by FABP5 and RGS5.
+3. SAMes Origin: Activated resident fibroblasts, characterized by matrix genes like COL1A1 and LUM.
+
+AddModuleScore was used to calculate the aggregate expression of these gene sets for every cell.
+A higher score indicates that a cell strongly expresses the signature genes for that specific origin.
+
+```{r marker_validation, fig.height=6, fig.width=10}
+# 1. Define the specific markers from the PDF table
+# They are grouped to make the plot easier to read
+markers_list <- list(
+  VSMC_Markers = c("PLN", "SORBS2", "PHLDA2", "SNCG", "MT1M", "MYH11"),
+  HSC_Markers = c("FABP5", "HIGD1B", "AGT", "RGS5", "CPE", "SSTR2"),
+  SAMes_Markers = c("LUM", "PTGDS", "DCN", "COL1A1", "FBLN1", "LTBP2")
+)
+
+# Flatten the list for the DotPlot function
+features_to_plot <- unlist(markers_list)
+
+# 2. Filter out genes that might have been filtered out during QC
+# (Safety check to prevent errors if a gene isn't in the matrix)
+features_to_plot <- features_to_plot[features_to_plot %in% rownames(seurat_obj)]
+
+# 3. Generate DotPlot
+DotPlot(seurat_obj, features = features_to_plot) +
+  RotatedAxis() +
+  ggtitle("Validation: Expression of Origin-Specific Markers") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  scale_color_gradient(low = "lightgrey", high = "blue")
+```
+
+The DotPlot above validates the automatic cluster annotation based on the module scores. A clear and specific expression pattern is observed for each gene signature:
+
+*   The VSMC cluster uniquely expresses contractile markers like MYH11 and PLN.
+*   The SAMes cluster shows high expression of extracellular matrix components such as COL1A1 and LUM, consistent with activated resident fibroblasts.
+*   The HSC cluster is distinctively enriched for FABP5 and RGS5.
+
+This confirms that the CAF heterogeneity in CRC-LM is driven by distinct cellular origins, preserved at the transcriptomic level.
 
 ### Conclusion
 
 Based on the module scores calculated above:
 
-*   **Cluster 0** corresponds to: **[Fill in based on highest score]**
-*   **Cluster 1** corresponds to: **[Fill in based on highest score]**
-*   **Cluster 2** corresponds to: **[Fill in based on highest score]**
+*   **Cluster 0** corresponds to: **HSC**, the cluster enriched for Fabp5/Sstr2.
+*   **Cluster 1** corresponds to: **SAMes**, the cluster enriched for Lum/Col1a1.
+*   **Cluster 2** corresponds to: **VSMC**, the cluster enriched for Sorbs2/Myh11.
 
-(Note: The code above calculates the scores. In the final rendered report, look at the `cluster_scores` table and the Violin plots to assign the identity to each cluster.)
+This confirms that the CAFs in this dataset are heterogeneous and likely recruited from different resident mesenchymal populations in the liver.
